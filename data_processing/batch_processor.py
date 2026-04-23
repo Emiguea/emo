@@ -195,7 +195,7 @@ class BatchProcessor:
         df["negative"] = (df["final_emotion"] == "negative").astype(int)
         df["neutral"] = (df["final_emotion"] == "neutral").astype(int)
         
-        resampled = df.resample(f"{window_minutes}T").agg({
+        resampled = df.resample(f"{window_minutes}min").agg({
             "positive": ["sum", "mean"],
             "negative": ["sum", "mean"],
             "neutral": ["sum", "mean"],

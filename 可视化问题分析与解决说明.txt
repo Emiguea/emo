@@ -1,0 +1,206 @@
+===============================================================================
+                    可视化图表问题分析与解决说明
+                      日期: 2026-04-23
+===============================================================================
+
+一、发现的问题汇总
+===============================================================================
+
+问题1: jieba 分词库未安装
+-----------------------------------
+- 症状: 运行时报错 "ModuleNotFoundError: No module named 'jieba'"
+- 影响: 文本分词无法正常工作，导致情感词典匹配失效
+
+问题2: 数据结构不统一导致 KeyError
+-----------------------------------
+- 症状: 生成直方图时报错 "KeyError: 'processed'"
+- 原因: 
+  - BatchProcessor.results 中的数据结构: 字段直接在顶层
+    { "emotion_score": x, "emotion_class": y, ... }
+  - StreamProcessor.results 中的数据结构: 字段嵌套在 "processed" 下
+    { "processed": { "emotion_score": x, ... }, ... }
+- 影响: plot_score_histogram() 和 plot_heatmap() 无法正确读取分数
+
+问题3: pandas FutureWarning ('T' 已弃用)
+-----------------------------------
+- 症状: 警告信息 "'T' is deprecated and will be removed in a future version, please use 'min' instead."
+- 原因: pandas 新版本中时间频率标识符 'T' (分钟) 已被弃用，应改用 'min'
+- 影响: 代码在未来 pandas 版本中可能无法运行
+
+问题4: 简单分词效果差 (当 jieba 不可用时)
+-----------------------------------
+- 症状: 大多数情感分数为 0.0，情感分类不准确
+- 原因: 
+  - 备用分词方案按单字切分中文
+  - 情感词典中的词大多是多字词 (如"好玩"、"精彩")
+  - 单字无法匹配到情感词典
+- 影响: 情感分析结果不准确
+
+
+二、已实施的修复方案
+===============================================================================
+
+修复1: 添加 jieba 备用分词机制 (preprocessing/text_processor.py)
+-------------------------------------------------------------------
+修改内容:
+- 添加 try-except 导入 jieba，设置 JIEBA_AVAILABLE 标志
+- 实现 simple_tokenize() 函数作为备用分词方案
+- 在 tokenize() 方法中根据 JIEBA_AVAILABLE 选择分词方式
+
+代码变更:
+```python
+try:
+    import jieba
+    JIEBA_AVAILABLE = True
+except ImportError:
+    JIEBA_AVAILABLE = False
+    print("Warning: jieba not found. Using simple character-based tokenization instead.")
+
+def simple_tokenize(text: str) -> List[str]:
+    # 简单的按字符分词方案
+    ...
+
+def tokenize(self, text: str) -> List[str]:
+    if JIEBA_AVAILABLE:
+        words = jieba.lcut(text)
+    else:
+        words = simple_tokenize(text)
+    ...
+```
+
+修复2: 统一数据结构访问 (visualization/visualizer.py)
+-------------------------------------------------------------------
+修改内容:
+- plot_score_histogram(): 添加条件判断，支持两种数据结构
+- plot_heatmap(): 同样添加条件判断
+
+代码变更 (plot_score_histogram 示例):
+```python
+# 修复前:
+scores = [r["processed"]["emotion_score"] for r in results]
+
+# 修复后:
+scores = []
+for r in results:
+    if "processed" in r:
+        scores.append(r["processed"]["emotion_score"])
+    elif "emotion_score" in r:
+        scores.append(r["emotion_score"])
+    else:
+        scores.append(0.0)
+```
+
+修复3: 更新时间频率标识符 (data_processing/batch_processor.py)
+-------------------------------------------------------------------
+修改内容:
+- 将 'T' (分钟) 改为 'min'
+
+代码变更:
+```python
+# 修复前:
+resampled = df.resample(f"{window_minutes}T").agg({...})
+
+# 修复后:
+resampled = df.resample(f"{window_minutes}min").agg({...})
+```
+
+
+三、验证结果
+===============================================================================
+
+运行测试脚本 test_visualization.py 结果:
+
+1. 依赖检查:
+   - pandas: OK (2.3.3)
+   - numpy: OK (2.0.2)
+   - matplotlib: OK (3.9.4)
+   - seaborn: OK (0.13.2)
+   - jieba: FAILED (但有备用方案)
+
+2. 可视化生成:
+   - 情感分布图: ✓ 成功
+   - 情感分数直方图: ✓ 成功 (已修复 KeyError)
+   - 情感强度曲线: ✓ 成功
+   - 情感热力图: ✓ 成功
+
+3. 输出文件 (output/ 目录):
+   - emotion_distribution_*.png
+   - score_histogram_*.png
+   - emotion_curve_*.png
+   - emotion_heatmap_*.png
+
+
+四、建议的后续操作
+===============================================================================
+
+1. 安装 jieba 分词库 (强烈推荐)
+   -----------------------------------
+   jieba 是准确中文分词的关键，没有它情感分析效果会很差。
+
+   安装命令:
+   ```bash
+   pip install jieba
+   ```
+
+   如果网络有问题，使用国内镜像:
+   ```bash
+   pip install jieba -i https://pypi.tuna.tsinghua.edu.cn/simple
+   ```
+
+2. 验证安装
+   -----------------------------------
+   安装后运行:
+   ```bash
+   python -c "import jieba; print(jieba.lcut('这个游戏太好玩了'))"
+   ```
+   应输出: ['这个', '游戏', '太', '好玩', '了']
+
+3. 运行完整演示
+   -----------------------------------
+   ```bash
+   python main.py
+   ```
+
+4. 可选: 安装 TensorFlow 使用 LSTM 模型
+   -----------------------------------
+   ```bash
+   pip install tensorflow
+   ```
+   注意: TensorFlow 较大 (~500MB)，需要良好的网络连接
+
+
+五、文件修改清单
+===============================================================================
+
+已修改的文件:
+
+1. preprocessing/text_processor.py
+   - 添加 jieba 导入容错
+   - 添加 simple_tokenize() 备用分词
+   - 更新 tokenize() 方法
+
+2. visualization/visualizer.py
+   - 修复 plot_score_histogram() 数据结构访问
+   - 修复 plot_heatmap() 数据结构访问
+
+3. data_processing/batch_processor.py
+   - 将 'T' 改为 'min' 以适配新 pandas
+
+
+六、技术支持
+===============================================================================
+
+如遇其他问题，请检查:
+1. Python 版本: 建议 3.8+
+2. 依赖版本: 运行 `pip list` 检查
+3. 错误信息: 仔细阅读报错信息中的具体模块和行号
+
+常见问题:
+- SSL 错误: 网络连接问题，可尝试使用国内 pip 镜像
+- 字体乱码: matplotlib 中文字体配置，当前已设置 SimHei/YaHei
+- 内存不足: 处理大量数据时考虑分批处理
+
+
+===============================================================================
+                              修复完成
+===============================================================================

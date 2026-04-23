@@ -1,8 +1,32 @@
 import re
-import jieba
 import numpy as np
 from typing import List, Dict, Tuple, Optional
 from config.settings import EMOTION_DICT_PATH, STOPWORDS_PATH, MAX_SEQUENCE_LENGTH
+
+try:
+    import jieba
+    JIEBA_AVAILABLE = True
+except ImportError:
+    JIEBA_AVAILABLE = False
+    print("Warning: jieba not found. Using simple character-based tokenization instead.")
+
+
+def simple_tokenize(text: str) -> List[str]:
+    tokens = []
+    i = 0
+    while i < len(text):
+        if '\u4e00' <= text[i] <= '\u9fff':
+            tokens.append(text[i])
+            i += 1
+        elif text[i].isalnum():
+            j = i
+            while j < len(text) and (text[j].isalnum() or text[j] == '_'):
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+        else:
+            i += 1
+    return tokens
 
 
 class TextProcessor:
@@ -53,7 +77,10 @@ class TextProcessor:
         return text.strip()
 
     def tokenize(self, text: str) -> List[str]:
-        words = jieba.lcut(text)
+        if JIEBA_AVAILABLE:
+            words = jieba.lcut(text)
+        else:
+            words = simple_tokenize(text)
         words = [w for w in words if w not in self.stopwords and w.strip()]
         return words
 

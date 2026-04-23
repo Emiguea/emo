@@ -131,7 +131,12 @@ class EmotionVisualizer:
                 weekday = dt.weekday()
                 
                 if 0 <= hour < rows and 0 <= weekday < cols:
-                    score = result["processed"]["emotion_score"]
+                    if "processed" in result:
+                        score = result["processed"]["emotion_score"]
+                    elif "emotion_score" in result:
+                        score = result["emotion_score"]
+                    else:
+                        score = 0.0
                     heatmap_data[hour, weekday] += score
                     count_data[hour, weekday] += 1
             except:
@@ -245,7 +250,14 @@ class EmotionVisualizer:
         if not MATPLOTLIB_AVAILABLE:
             raise RuntimeError("Matplotlib is required for plotting")
         
-        scores = [r["processed"]["emotion_score"] for r in results]
+        scores = []
+        for r in results:
+            if "processed" in r:
+                scores.append(r["processed"]["emotion_score"])
+            elif "emotion_score" in r:
+                scores.append(r["emotion_score"])
+            else:
+                scores.append(0.0)
         
         fig, ax = plt.subplots(figsize=self.figure_size)
         
