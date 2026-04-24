@@ -20,6 +20,26 @@ EPOCHS = 10
 REAL_TIME_BUFFER_SIZE = 100
 EMOTION_CLASSES = ["positive", "neutral", "negative"]
 
+BERT_CONFIG = {
+    "default_model": "hfl/chinese-roberta-wwm-ext",
+    "sentiment_models": [
+        "hfl/chinese-roberta-wwm-ext-sentiment",
+        "IDEA-CCNL/Erlangshen-Roberta-110M-Sentiment",
+        "uer/roberta-base-finetuned-jd-binary-chinese",
+    ],
+    "max_length": 512,
+    "device": None,
+}
+
+INTENSITY_CONFIG = {
+    "positive_min": 50.0,
+    "positive_max": 100.0,
+    "neutral_min": 40.0,
+    "neutral_max": 60.0,
+    "negative_min": 0.0,
+    "negative_max": 50.0,
+}
+
 VISUALIZATION = {
     "figure_size": (12, 8),
     "dpi": 100,
