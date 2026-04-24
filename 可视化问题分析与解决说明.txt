@@ -1,0 +1,357 @@
+===============================================================================
+                    可视化图表问题分析与解决说明
+                      日期: 2026-04-24
+===============================================================================
+
+一、发现的问题汇总
+===============================================================================
+
+问题1: jieba 分词库未安装
+-----------------------------------
+- 症状: 运行时报错 "ModuleNotFoundError: No module named 'jieba'"
+- 影响: 文本分词无法正常工作，导致情感词典匹配失效
+
+问题2: 数据结构不统一导致 KeyError
+-----------------------------------
+- 症状: 生成直方图时报错 "KeyError: 'processed'"
+- 原因: 
+  - BatchProcessor.results 中的数据结构: 字段直接在顶层
+    { "emotion_score": x, "emotion_class": y, ... }
+  - StreamProcessor.results 中的数据结构: 字段嵌套在 "processed" 下
+    { "processed": { "emotion_score": x, ... }, ... }
+- 影响: plot_score_histogram() 和 plot_heatmap() 无法正确读取分数
+
+问题3: pandas FutureWarning ('T' 已弃用)
+-----------------------------------
+- 症状: 警告信息 "'T' is deprecated and will be removed in a future version, please use 'min' instead."
+- 原因: pandas 新版本中时间频率标识符 'T' (分钟) 已被弃用，应改用 'min'
+- 影响: 代码在未来 pandas 版本中可能无法运行
+
+问题4: 简单分词效果差 (当 jieba 不可用时)
+-----------------------------------
+- 症状: 大多数情感分数为 0.0，情感分类不准确
+- 原因: 
+  - 备用分词方案按单字切分中文
+  - 情感词典中的词大多是多字词 (如"好玩"、"精彩")
+  - 单字无法匹配到情感词典
+- 影响: 情感分析结果不准确
+
+问题5: jieba 全局状态污染 (关键问题)
+-----------------------------------
+- 症状: 分词结果不稳定，数据对不上
+- 原因: 
+  - jieba.lcut() 使用全局分词器实例
+  - 其他代码或库可能调用 jieba.add_word()、jieba.load_userdict()
+  - jieba.enable_paddle() 等会改变全局分词模式
+  - 多个 TextProcessor 实例共享同一个全局分词器
+- 影响: 
+  - 分词结果不可预测
+  - 情感词典匹配不一致
+  - 不同处理器实例之间相互干扰
+
+
+二、已实施的修复方案
+===============================================================================
+
+修复1: 添加 jieba 备用分词机制 (preprocessing/text_processor.py)
+-------------------------------------------------------------------
+修改内容:
+- 添加 try-except 导入 jieba，设置 JIEBA_AVAILABLE 标志
+- 实现 simple_tokenize() 函数作为备用分词方案
+- 在 tokenize() 方法中根据 JIEBA_AVAILABLE 选择分词方式
+
+代码变更:
+```python
+try:
+    import jieba
+    JIEBA_AVAILABLE = True
+except ImportError:
+    JIEBA_AVAILABLE = False
+    print("Warning: jieba not found. Using simple character-based tokenization instead.")
+
+def simple_tokenize(text: str) -> List[str]:
+    # 简单的按字符分词方案
+    ...
+
+def tokenize(self, text: str) -> List[str]:
+    if JIEBA_AVAILABLE:
+        words = jieba.lcut(text)
+    else:
+        words = simple_tokenize(text)
+    ...
+```
+
+修复2: 统一数据结构访问 (visualization/visualizer.py)
+-------------------------------------------------------------------
+修改内容:
+- plot_score_histogram(): 添加条件判断，支持两种数据结构
+- plot_heatmap(): 同样添加条件判断
+
+代码变更 (plot_score_histogram 示例):
+```python
+# 修复前:
+scores = [r["processed"]["emotion_score"] for r in results]
+
+# 修复后:
+scores = []
+for r in results:
+    if "processed" in r:
+        scores.append(r["processed"]["emotion_score"])
+    elif "emotion_score" in r:
+        scores.append(r["emotion_score"])
+    else:
+        scores.append(0.0)
+```
+
+修复3: 更新时间频率标识符 (data_processing/batch_processor.py)
+-------------------------------------------------------------------
+修改内容:
+- 将 'T' (分钟) 改为 'min'
+
+代码变更:
+```python
+# 修复前:
+resampled = df.resample(f"{window_minutes}T").agg({...})
+
+# 修复后:
+resampled = df.resample(f"{window_minutes}min").agg({...})
+```
+
+修复4: 使用独立分词器实例 (preprocessing/text_processor.py) [关键修复]
+-------------------------------------------------------------------
+这是解决 jieba 全局状态问题的核心修复。
+
+修改内容:
+1. 创建 IsolatedTokenizer 类封装独立分词器
+2. 使用 jieba.Tokenizer() 创建独立实例，而非全局 jieba
+3. 每个 TextProcessor 拥有自己的分词器和词典
+4. 支持自定义词和用户词典加载
+5. 自动将情感词典中的词添加到分词器
+6. 改进情感分数计算（支持短语匹配）
+
+代码变更:
+```python
+class IsolatedTokenizer:
+    def __init__(self):
+        self._tokenizer = None
+        self._custom_words = set()
+        
+        if JIEBA_AVAILABLE:
+            try:
+                from jieba import Tokenizer
+                self._tokenizer = Tokenizer()  # 独立实例！
+                print("Isolated jieba tokenizer created successfully")
+            except Exception as e:
+                print("Warning: Failed to create isolated tokenizer")
+                self._tokenizer = None
+    
+    def lcut(self, text: str, ...) -> List[str]:
+        if self._tokenizer is not None:
+            return self._tokenizer.lcut(text, ...)  # 使用独立实例
+        elif JIEBA_AVAILABLE and jieba is not None:
+            return jieba.lcut(text, ...)  # 降级到全局
+        else:
+            return simple_tokenize(text)
+    
+    def add_word(self, word: str, ...):
+        if self._tokenizer is not None:
+            self._tokenizer.add_word(word, ...)  # 只影响当前实例
+            self._custom_words.add(word)
+    
+    def load_userdict(self, dict_path: str):
+        if self._tokenizer is not None:
+            self._tokenizer.load_userdict(dict_path)  # 只影响当前实例
+
+
+class TextProcessor:
+    def __init__(self, user_dict_path=None, custom_words=None):
+        self._tokenizer = IsolatedTokenizer()  # 每个实例独立分词器
+        
+        if user_dict_path:
+            self.load_userdict(user_dict_path)
+        
+        if custom_words:
+            for word in custom_words:
+                self.add_word(word)
+        
+        self._add_emotion_words_to_tokenizer()  # 情感词典词添加到分词器
+```
+
+关键优势:
+1. 每个 TextProcessor 实例拥有独立的分词器
+2. 全局 jieba 的修改不会影响当前分词器
+3. 不同 TextProcessor 实例之间互不干扰
+4. 支持为不同用途创建不同的分词器配置
+
+
+三、验证结果
+===============================================================================
+
+运行测试脚本结果:
+
+1. 依赖检查:
+   - pandas: OK (2.3.3)
+   - numpy: OK (2.0.2)
+   - matplotlib: OK (3.9.4)
+   - seaborn: OK (0.13.2)
+   - jieba: FAILED (但有备用方案)
+
+2. 可视化生成:
+   - 情感分布图: OK
+   - 情感分数直方图: OK (已修复 KeyError)
+   - 情感强度曲线: OK
+   - 情感热力图: OK
+
+3. 独立分词器测试 (需安装 jieba 验证):
+   - 全局 jieba.add_word() 不会影响独立分词器
+   - 处理器A的自定义词不会出现在处理器B中
+   - 情感词典词自动添加到分词器
+
+4. 输出文件 (output/ 目录):
+   - emotion_distribution_*.png
+   - score_histogram_*.png
+   - emotion_curve_*.png
+   - emotion_heatmap_*.png
+
+
+四、建议的后续操作
+===============================================================================
+
+1. 安装 jieba 分词库 (强烈推荐)
+   -----------------------------------
+   jieba 是准确中文分词的关键，没有它情感分析效果会很差。
+
+   安装命令:
+   ```bash
+   pip install jieba
+   ```
+
+   如果网络有问题，使用国内镜像:
+   ```bash
+   pip install jieba -i https://pypi.tuna.tsinghua.edu.cn/simple
+   ```
+
+2. 验证安装
+   -----------------------------------
+   安装后运行:
+   ```bash
+   python -c "import jieba; print(jieba.lcut('这个游戏太好玩了'))"
+   ```
+   应输出: ['这个', '游戏', '太', '好玩', '了']
+
+3. 测试独立分词器
+   -----------------------------------
+   运行测试脚本:
+   ```bash
+   python test_isolated_tokenizer.py
+   ```
+
+4. 运行完整演示
+   -----------------------------------
+   ```bash
+   python main.py
+   ```
+
+5. 可选: 安装 TensorFlow 使用 LSTM 模型
+   -----------------------------------
+   ```bash
+   pip install tensorflow
+   ```
+   注意: TensorFlow 较大 (~500MB)，需要良好的网络连接
+
+
+五、文件修改清单
+===============================================================================
+
+已修改的文件:
+
+1. preprocessing/text_processor.py (主要修改)
+   - 添加 IsolatedTokenizer 类
+   - 使用独立的 jieba.Tokenizer 实例
+   - 支持自定义词和用户词典
+   - 改进情感分数计算（短语匹配）
+   - 添加 get_tokenizer_info() 方法
+
+2. visualization/visualizer.py
+   - 修复 plot_score_histogram() 数据结构访问
+   - 修复 plot_heatmap() 数据结构访问
+
+3. data_processing/batch_processor.py
+   - 将 'T' 改为 'min' 以适配新 pandas
+
+
+六、新增/改进的功能
+===============================================================================
+
+1. 独立分词器
+   - 每个 TextProcessor 拥有自己的 jieba.Tokenizer 实例
+   - 不受全局 jieba 状态影响
+   - 多个处理器实例互不干扰
+
+2. 自定义词支持
+   ```python
+   # 方式1: 构造时传入
+   processor = TextProcessor(custom_words=["弹幕大神", "游戏玩家"])
+   
+   # 方式2: 动态添加
+   processor.add_word("新词汇", freq=1000)
+   ```
+
+3. 用户词典支持
+   ```python
+   processor = TextProcessor(user_dict_path="path/to/my_dict.txt")
+   # 或
+   processor.load_userdict("path/to/my_dict.txt")
+   ```
+   
+   用户词典格式:
+   ```
+   自定义词 词频 词性
+   弹幕大神 1000 n
+   游戏玩家 1000 n
+   ```
+
+4. 短语匹配情感分数
+   - 分词后尝试将相邻词组合成短语
+   - 提高多字词情感词的匹配率
+
+5. 分词器信息查询
+   ```python
+   info = processor.get_tokenizer_info()
+   print(info)
+   # {
+   #   'jieba_available': True,
+   #   'using_isolated_tokenizer': True,
+   #   'custom_words_count': 50,
+   #   'custom_words': ['好极了', '太棒了', ...]
+   # }
+   ```
+
+
+七、技术支持
+===============================================================================
+
+如遇其他问题，请检查:
+1. Python 版本: 建议 3.8+
+2. 依赖版本: 运行 `pip list` 检查
+3. 错误信息: 仔细阅读报错信息中的具体模块和行号
+
+常见问题:
+- SSL 错误: 网络连接问题，可尝试使用国内 pip 镜像
+- 字体乱码: matplotlib 中文字体配置，当前已设置 SimHei/YaHei
+- 内存不足: 处理大量数据时考虑分批处理
+- jieba 安装失败: 检查网络连接或使用国内镜像
+
+
+===============================================================================
+                              修复完成
+===============================================================================
+
+关键修复总结:
+1. 使用独立的 jieba.Tokenizer 实例，解决全局状态污染问题
+2. 每个 TextProcessor 拥有自己的分词器和词典
+3. 支持自定义词和用户词典
+4. 自动将情感词典中的词添加到分词器
+5. 改进情感分数计算（短语匹配）
+6. 修复数据结构不统一导致的 KeyError
+7. 修复 pandas FutureWarning
